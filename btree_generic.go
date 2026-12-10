@@ -28,7 +28,9 @@
 // It has a flatter structure than an equivalent red-black or other binary tree,
 // which in some cases yields better memory usage and/or performance.
 // See some discussion on the matter here:
-//   http://google-opensource.blogspot.com/2013/01/c-containers-that-save-memory-and-time.html
+//
+//	http://google-opensource.blogspot.com/2013/01/c-containers-that-save-memory-and-time.html
+//
 // Note, though, that this project is in no way related to the C++ B-Tree
 // implementation written about there.
 //
@@ -36,13 +38,14 @@
 // slice of children.  For basic numeric values or raw structs, this can cause
 // efficiency differences when compared to equivalent C++ template code that
 // stores values in arrays within the node:
-//   * Due to the overhead of storing values as interfaces (each
+//   - Due to the overhead of storing values as interfaces (each
 //     value needs to be stored as the value itself, then 2 words for the
 //     interface pointing to that value and its type), resulting in higher
 //     memory use.
-//   * Since interfaces can point to values anywhere in memory, values are
+//   - Since interfaces can point to values anywhere in memory, values are
 //     most likely not stored in contiguous blocks, resulting in a higher
 //     number of cache misses.
+//
 // These issues don't tend to matter, though, when working with strings or other
 // heap-allocated structures, since C++-equivalent structures also must store
 // pointers and also distribute their values across the heap.
@@ -224,8 +227,8 @@ func (s items[T]) find(item T, less func(T, T) bool) (index int, found bool) {
 // node is an internal node in a tree.
 //
 // It must at all times maintain the invariant that either
-//   * len(children) == 0, len(items) unconstrained
-//   * len(children) == len(items) + 1
+//   - len(children) == 0, len(items) unconstrained
+//   - len(children) == len(items) + 1
 type node[T any] struct {
 	items    items[T]
 	children items[*node[T]]
@@ -420,15 +423,20 @@ func (n *node[T]) remove(item T, minItems int, typ toRemove) (_ T, _ bool) {
 // remove it.
 //
 // Most documentation says we have to do two sets of special casing:
-//   1) item is in this node
-//   2) item is in child
+//  1. item is in this node
+//  2. item is in child
+//
 // In both cases, we need to handle the two subcases:
-//   A) node has enough values that it can spare one
-//   B) node doesn't have enough values
+//
+//	A) node has enough values that it can spare one
+//	B) node doesn't have enough values
+//
 // For the latter, we have to check:
-//   a) left sibling has node to spare
-//   b) right sibling has node to spare
-//   c) we must merge
+//
+//	a) left sibling has node to spare
+//	b) right sibling has node to spare
+//	c) we must merge
+//
 // To simplify our code here, we handle cases #1 and #2 the same:
 // If a node doesn't have enough items, we make sure it does (using a,b,c).
 // We then simply redo our remove call, and the second time (regardless of
@@ -462,7 +470,11 @@ func (n *node[T]) growChildAndRemove(i int, item T, minItems int, typ toRemove) 
 		child := n.mutableChild(i)
 		// merge with right child
 		mergeItem := n.items.removeAt(i)
-		mergeChild := n.children.removeAt(i + 1)
+		// Make sure the merged sibling is writable in this context before its
+		// slices are adopted and the node itself is released.  A sibling can
+		// already carry this context (e.g. it was copied by an earlier
+		// operation in the same transaction); mutableFor is a no-op then.
+		mergeChild := n.children.removeAt(i + 1).mutableFor(n.cow)
 		child.items = append(child.items, mergeItem)
 		child.items = append(child.items, mergeChild.items...)
 		child.children = append(child.children, mergeChild.children...)
@@ -581,6 +593,11 @@ func (n *node[T]) print(w io.Writer, level int) {
 // Write operations are not safe for concurrent mutation by multiple
 // goroutines, but Read operations are.
 type BTreeG[T any] struct {
+	// mu serializes publication of root/cow/length between a transaction
+	// commit and the lazy snapshot/Clone capture.  The per-operation tree
+	// machinery stays lock-free (and copy-on-write) for readers; mu is never
+	// held while a batch applies its mutations to a private working tree.
+	mu     sync.RWMutex
 	degree int
 	length int
 	root   *node[T]
@@ -622,16 +639,46 @@ type copyOnWriteContext[T any] struct {
 // copies due to the aforementioned copy-on-write logic, but should converge to
 // the original performance characteristics of the original tree.
 func (t *BTreeG[T]) Clone() (t2 *BTreeG[T]) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.cloneLocked()
+}
+
+// cloneLocked is Clone without taking t.mu; callers must hold t.mu (write
+// lock) or otherwise guarantee exclusive access to the tree's publication
+// fields.  It is used by the transactional batch machinery when it needs a
+// private working tree without the context split that Clone performs on t.
+func (t *BTreeG[T]) cloneLocked() (t2 *BTreeG[T]) {
 	// Create two entirely new copy-on-write contexts.
 	// This operation effectively creates three trees:
 	//   the original, shared nodes (old b.cow)
 	//   the new b.cow nodes
 	//   the new out.cow nodes
 	cow1, cow2 := *t.cow, *t.cow
-	out := *t
+	out := &BTreeG[T]{
+		degree: t.degree,
+		length: t.length,
+		root:   t.root,
+		cow:    &cow2,
+	}
 	t.cow = &cow1
-	out.cow = &cow2
-	return &out
+	return out
+}
+
+// Snapshot returns a lazy, point-in-time read-only view of the tree.
+//
+// It is equivalent to Clone: the returned tree shares the current node
+// structure with t and both sides use copy-on-write, so taking a snapshot is
+// O(1) and the snapshot keeps observing the same key set even while t is
+// updated through committed transactions or single-key writes.  Snapshot is
+// safe to call concurrently with transaction commits; the call itself only
+// captures the current root/context under the tree's publication lock.
+//
+// The returned snapshot must not be mutated concurrently with other writes
+// to itself; as with Clone, the snapshot and the original may be used
+// concurrently once Snapshot returns.
+func (t *BTreeG[T]) Snapshot() *BTreeG[T] {
+	return t.Clone()
 }
 
 // maxItems returns the max number of items to allow per node.
@@ -858,13 +905,14 @@ func (t *BTreeG[T]) Len() int {
 // one, instead of being lost to the garbage collector.
 //
 // This call takes:
-//   O(1): when addNodesToFreelist is false, this is a single operation.
-//   O(1): when the freelist is already full, it breaks out immediately
-//   O(freelist size):  when the freelist is empty and the nodes are all owned
-//       by this tree, nodes are added to the freelist until full.
-//   O(tree size):  when all nodes are owned by another tree, all nodes are
-//       iterated over looking for nodes to add to the freelist, and due to
-//       ownership, none are.
+//
+//	O(1): when addNodesToFreelist is false, this is a single operation.
+//	O(1): when the freelist is already full, it breaks out immediately
+//	O(freelist size):  when the freelist is empty and the nodes are all owned
+//	    by this tree, nodes are added to the freelist until full.
+//	O(tree size):  when all nodes are owned by another tree, all nodes are
+//	    iterated over looking for nodes to add to the freelist, and due to
+//	    ownership, none are.
 func (t *BTreeG[T]) Clear(addNodesToFreelist bool) {
 	if t.root != nil && addNodesToFreelist {
 		t.root.reset(t.cow)
@@ -1071,13 +1119,14 @@ func (t *BTree) Len() int {
 // one, instead of being lost to the garbage collector.
 //
 // This call takes:
-//   O(1): when addNodesToFreelist is false, this is a single operation.
-//   O(1): when the freelist is already full, it breaks out immediately
-//   O(freelist size):  when the freelist is empty and the nodes are all owned
-//       by this tree, nodes are added to the freelist until full.
-//   O(tree size):  when all nodes are owned by another tree, all nodes are
-//       iterated over looking for nodes to add to the freelist, and due to
-//       ownership, none are.
+//
+//	O(1): when addNodesToFreelist is false, this is a single operation.
+//	O(1): when the freelist is already full, it breaks out immediately
+//	O(freelist size):  when the freelist is empty and the nodes are all owned
+//	    by this tree, nodes are added to the freelist until full.
+//	O(tree size):  when all nodes are owned by another tree, all nodes are
+//	    iterated over looking for nodes to add to the freelist, and due to
+//	    ownership, none are.
 func (t *BTree) Clear(addNodesToFreelist bool) {
 	(*BTreeG[Item])(t).Clear(addNodesToFreelist)
 }
